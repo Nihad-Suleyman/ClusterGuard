@@ -1,0 +1,95 @@
+services:
+  namenode:
+    image: clusterguard:dev
+    hostname: namenode
+    command:
+    - bash
+    - -lc
+    - test -f /hdfs/name/current/VERSION || hdfs namenode -format -nonInteractive;
+      exec hdfs namenode
+    build: .
+    ports:
+    - 127.0.0.1:9870:9870
+    volumes:
+    - nn:/hdfs/name
+  datanode1:
+    image: clusterguard:dev
+    hostname: datanode1
+    command:
+    - bash
+    - -lc
+    - exec hdfs datanode
+    depends_on:
+    - namenode
+    volumes:
+    - dn1:/hdfs/data
+  datanode2:
+    image: clusterguard:dev
+    hostname: datanode2
+    command:
+    - bash
+    - -lc
+    - exec hdfs datanode
+    depends_on:
+    - namenode
+    volumes:
+    - dn2:/hdfs/data
+  datanode3:
+    image: clusterguard:dev
+    hostname: datanode3
+    command:
+    - bash
+    - -lc
+    - exec hdfs datanode
+    depends_on:
+    - namenode
+    volumes:
+    - dn3:/hdfs/data
+  resourcemanager:
+    image: clusterguard:dev
+    hostname: resourcemanager
+    command:
+    - bash
+    - -lc
+    - exec yarn resourcemanager
+    ports:
+    - 127.0.0.1:8088:8088
+  nodemanager1:
+    image: clusterguard:dev
+    hostname: nodemanager1
+    command:
+    - bash
+    - -lc
+    - exec yarn nodemanager
+    depends_on:
+    - resourcemanager
+    - namenode
+  nodemanager2:
+    image: clusterguard:dev
+    hostname: nodemanager2
+    command:
+    - bash
+    - -lc
+    - exec yarn nodemanager
+    depends_on:
+    - resourcemanager
+    - namenode
+  client:
+    image: clusterguard:dev
+    hostname: client
+    command:
+    - bash
+    - -lc
+    - sleep infinity
+    depends_on:
+    - namenode
+    - resourcemanager
+    volumes:
+    - .:/project
+    ports:
+    - 127.0.0.1:4040:4040
+volumes:
+  nn: {}
+  dn1: {}
+  dn2: {}
+  dn3: {}
