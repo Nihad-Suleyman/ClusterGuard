@@ -39,7 +39,7 @@ def label(s): return s.replace('spark_','').replace('_',' ').title()
 
 st.sidebar.title('ClusterGuard')
 st.sidebar.caption('Distributed log intelligence')
-page=st.sidebar.radio('Workspace',['System overview','Anomaly detection','BGL alerts','Performance','Fault tolerance'])
+page=st.sidebar.radio('Workspace',['System overview','Anomaly detection','BGL alerts','Performance','Learning curves','Fault tolerance'])
 st.sidebar.divider()
 st.sidebar.caption('Hadoop 3.4.1 · Spark 3.5.5 · YARN\n\nHistorical experiments, not live telemetry.')
 st.sidebar.markdown('[HDFS console](http://localhost:9870) · [YARN console](http://localhost:8088)')
@@ -87,7 +87,7 @@ elif page=='Anomaly detection':
         chart((base.mark_rect().encode(color=alt.condition('datum.Actual === datum.Predicted',alt.value('#D1EDE5'),alt.value('#F9D9C6')),tooltip=['Actual','Predicted','Count'])+base.mark_text(fontSize=22,color='#182638').encode(text=alt.Text('Count:Q',format=','))).properties(height=235))
     with right:
         title('Rule baseline vs selected model')
-        d=pd.DataFrame(metrics).T.reset_index(names='model'); d['model']=d.model.map(label)
+        d=pd.DataFrame(metrics).T.rename_axis('model').reset_index(); d['model']=d.model.map(label)
         long=d.melt(id_vars='model',value_vars=['precision','recall','f1','pr_auc'],var_name='metric',value_name='value')
         chart(alt.Chart(long).mark_bar().encode(x=alt.X('metric:N',title=None),xOffset='model:N',y=alt.Y('value:Q',scale=alt.Scale(domain=[0,1]),axis=alt.Axis(format='%'),title='Score'),color=alt.Color('model:N',scale=alt.Scale(range=[AMBER,BLUE])),tooltip=['model','metric',alt.Tooltip('value:Q',format='.2%')]).properties(height=235))
     title('Validation model selection'); v=table('validation_models')
@@ -122,6 +122,25 @@ elif page=='Performance':
     title('Throughput'); summary['throughput']=summary.lines/summary['mean']; chart(alt.Chart(summary).mark_line(point=True).encode(x=x,y=alt.Y('throughput:Q',title='Records / second'),color=alt.Color('engine:N',scale=colors),tooltip=['lines','engine',alt.Tooltip('throughput:Q',format=',.0f')]).properties(height=260))
     display(summary.round(3)); title('Individual measurements'); display(b.drop(columns='verified_flag')); download(bench,'benchmark')
     st.caption('Includes startup and output writes. Results apply to this workload and single-host Docker cluster; not a universal engine comparison.')
+elif page=='Learning curves':
+    d=table('learning_curve')
+    if d.empty: missing(); st.stop()
+    st.caption('Validation only · fixed threshold 0.95 · nested training subsets. The held-out test set was not used.')
+    s=d.groupby('fraction',as_index=False).agg(training_blocks=('training_blocks','mean'),f1=('f1','mean'),pr_auc=('pr_auc','mean'),training_seconds=('training_seconds','mean'))
+    s['pool_percent']=s.fraction*100
+    full=s.iloc[-1]; small=s.iloc[(s.fraction-.1).abs().argmin()]
+    cols=st.columns(3)
+    cols[0].metric('10% pool validation F1',pct(small.f1))
+    cols[1].metric('Full pool validation F1',pct(full.f1))
+    cols[2].metric('Training time reduction',pct(1-small.training_seconds/full.training_seconds))
+    title('Predictive performance versus training volume')
+    long=s.melt(id_vars=['pool_percent','training_blocks'],value_vars=['f1','pr_auc'],var_name='metric',value_name='score')
+    x=alt.X('pool_percent:Q',title='Training pool used (%)')
+    chart(alt.Chart(long).mark_line(point=True).encode(x=x,y=alt.Y('score:Q',scale=alt.Scale(domain=[0,1]),axis=alt.Axis(format='%')),color='metric:N',tooltip=['pool_percent','training_blocks','metric',alt.Tooltip('score:Q',format='.2%')]).properties(height=280))
+    title('Model fitting time')
+    chart(alt.Chart(s).mark_line(point=True,color=BLUE).encode(x=x,y=alt.Y('training_seconds:Q',title='Seconds'),tooltip=['pool_percent',alt.Tooltip('training_seconds:Q',format='.2f')]).properties(height=240))
+    display(d.round(4)); download(d,'learning_curve')
+    st.caption('Single sampling repetition in the original experiment. Timing excludes preprocessing and evaluation; startup and warm-up can affect small runs. The original full-pool classifier remains the submitted model.')
 else:
     if not fault: missing(); st.stop()
     cols=st.columns(4)

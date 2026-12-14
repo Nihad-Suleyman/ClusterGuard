@@ -1,62 +1,112 @@
 # ClusterGuard
-INFT 4836 · Introduction to Big Data Analytics · Fall 2026
 
-A reproducible historical distributed-log analytics platform. Implements the submitted proposal with Hadoop HDFS, YARN, custom Java MapReduce, PySpark/Spark SQL, Spark ML and Streamlit. This is a development version; actual cluster runs and measured results are still required.
+Distributed system log analytics and anomaly detection | ADA University · INFT 4836 · Fall 2026
+
+ClusterGuard converts historical HDFS and BGL logs into system-health summaries, compares Hadoop MapReduce with Spark, detects anomalous HDFS block sequences and tests data availability during a controlled storage-node outage.
 
 ## Architecture
-Three HDFS DataNodes (replication 3), one NameNode, one YARN ResourceManager, two NodeManagers and one submission client. All run on a single host in Docker, so this is a multi-process cluster, not three physical machines. Spark runs on YARN. Dashboard runs on the host and reads exported small tables; bulk data remains in HDFS.
 
-## Setup (macOS / Linux)
-Install Docker Desktop (Compose v2) and Python 3.10–3.12 on the host. Start Docker. On a 16 GB Mac, close heavy apps and allocate about 9–10 GB RAM and 6 CPU cores to Docker if available. Reserve at least 25 GB disk space. The image uses Java 11, Hadoop 3.4.1 and Spark 3.5.5. These are pinned for reproducibility, not claimed to be latest. Native Hadoop libraries may be unavailable on ARM; Java fallback is expected for many operations. If the image cannot build natively on Apple Silicon, use `DOCKER_DEFAULT_PLATFORM=linux/amd64` for both build and run, noting that emulation affects benchmark results.
+```mermaid
+flowchart TD
+  A[Loghub HDFS_v1 and BGL] --> B[HDFS: NameNode + 3 DataNodes]
+  B --> C[Java MapReduce on YARN]
+  B --> D[PySpark on YARN]
+  D --> E[Block sequences and hashed features]
+  E --> F[Spark ML classifiers]
+  C --> G[Benchmark results]
+  D --> G
+  F --> H[Evaluation artifacts]
+  B --> I[DataNode outage experiment]
+  G --> J[Streamlit dashboard]
+  H --> J
+  I --> J
+```
 
-Run from the extracted project directory:
+Eight Docker containers: one NameNode, three DataNodes, one ResourceManager, two NodeManagers and a submission client. Java 11, Hadoop 3.4.1, Spark 3.5.5. HDFS replication factor 3. All services share one physical host; this is not a production deployment.
+
+## Observed results — 14 December 2026
+
+Experiments ran on an ARM64 MacBook Air with 16 GB host RAM, Docker reporting 10 CPUs and 7.748 GiB RAM. HDFS parsed 11,175,629 lines with zero header parse failures and matched all 575,061 labeled blocks. BGL is a separate dataset containing approximately 4.75 million messages.
+
+| HDFS workload | MapReduce mean (s) | Spark mean (s) |
+|---|---:|---:|
+| 100,000 | 12.21 | 12.64 |
+| 1,000,000 | 13.24 | 14.37 |
+| 5,000,000 | 21.65 | 15.61 |
+| 11,175,629 | 33.77 | 20.27 |
+
+Three repetitions per engine and workload; all 24 runs verified equal aggregation results. Spark reduced full-workload runtime by approximately 40% (1.67x speedup). Smaller workloads favored MapReduce slightly. Measurements include application startup and output writing.
+
+### Anomaly detection
+
+| Held-out test metric | Severity-rule baseline | Selected Decision Tree |
+|---|---:|---:|
+| Precision | 6.16% | 93.55% |
+| Recall | 48.61% | 99.44% |
+| F1 | 10.93% | 96.40% |
+| PR-AUC | 5.34% | 98.55% |
+| False positives | 25,259 | 234 |
+| False negatives | 1,753 | 19 |
+
+The selected tree detected 3,392 of 3,411 anomalous test blocks. Validation F1 was 95.94%. Logistic regression and random forest were also evaluated on validation data.
+
+### Training-size experiment
+
+With a fixed validation set and threshold 0.95, 34,351 training blocks (approximately 10% of the training pool) achieved 95.22% validation F1 in 2.69 seconds of model fitting, versus 95.94% in 15.48 seconds with 345,192 blocks. One sampling repetition; timing excludes feature extraction. The full-pool model remains the final evaluated classifier.
+
+### Fault tolerance
+
+DataNode 3 was stopped, failure observed, and the entire HDFS.log remained readable with identical SHA-256 before and during the outage. The outage read took 18 seconds. After restart, fsck reported all 38 raw-data blocks healthy with three replicas each and no missing or corrupt blocks.
+
+## Reproduce locally
+
+Install Docker Desktop and Python (3.10–3.12 recommended). Allow at least 25 GB free disk and approximately 8–10 GB Docker memory. Run from repository root:
 
 ```bash
 python3 -m unittest discover -s tests -v
 bash scripts/cluster.sh
-```
-
-Check http://localhost:9870 (HDFS) and http://localhost:8088 (YARN). If startup fails, inspect `docker compose ps` and `docker compose logs --tail=100`. Do not run the next stage until three DataNodes and two NodeManagers have registered.
-
-## Data
-```bash
 python3 scripts/download.py
 bash scripts/ingest.sh
-```
-Official archive: https://zenodo.org/records/8196385 . Dataset documentation: https://github.com/logpai/loghub . If an automatic download fails, download HDFS_v1.zip and BGL.zip manually and extract HDFS.log, BGL.log and anomaly_label.csv into `data/`. Do not use the 2k-line samples for final evaluation: they are not complete labeled block sequences. Archive and raw logs are excluded from Git. Cite Loghub in the report: J. Zhu et al., *Loghub: A Large Collection of System Log Datasets for AI-driven Log Analytics*, ISSRE 2023; refer to the source dataset readmes for original citations and terms.
-
-## Analysis and model
-```bash
 bash scripts/spark.sh /project/src/pipeline.py
-```
-HDFS headers are parsed into date/time, severity, component and message. Regex-based event normalization replaces block identifiers, IP addresses and numeric fields. This is a simple template parser, not Drain. Group events by each referenced block, sort by timestamp, use event text to deterministically break ties (same-second true source ordering is unknown). Hash event unigrams and adjacent transition bigrams into 4096 features. Labels are joined only by block ID. The split is a deterministic hash-based 80/20 block split, not temporal; it avoids the same block appearing in both partitions, but does not guarantee independence between blocks from the same incident. Label imbalance is handled using training-only inverse-frequency weights. Logistic regression uses fixed hyperparameters and a 0.5 threshold; no test-set tuning. The rule flags blocks containing WARN, ERROR or FATAL. Both use the same held-out blocks. PR-AUC for the rule uses its binary score and has lower ranking resolution. Predictions and model are stored in HDFS. BGL first-column alert tags are analyzed separately; '-' indicates no alert. No claims of prospective failure prediction.
-
-Inspect artifacts/metrics.json and split_counts.csv. Dashboard shows top 500 test blocks by score; full predictions are in HDFS. A high model score is not necessarily a calibrated probability after class weighting.
-
-## Benchmarks
-```bash
-python3 scripts/benchmark.py --sizes 100000 --repeats 1  # initial smoke test
-python3 scripts/benchmark.py --sizes 100000 1000000 0 --repeats 3  # final runs; 0 means full
-```
-Both engines count identical `(severity, component)` keys, including malformed records as UNPARSED. This task is distinct from richer pattern extraction. The benchmark alternates engine order, includes job submission and output writes, verifies exact count equality, and records elapsed wall time and throughput. Do not report a speedup until the benchmark runs. JVM startup, Docker resource allocation, filesystem caching and different default shuffle strategies influence results. Record host CPU/RAM, Docker limits, versions and any emulation. Use median timings, disclose repeat count; do not claim universal Spark superiority.
-
-## Fault tolerance
-```bash
+python3 scripts/benchmark.py --sizes 100000 1000000 5000000 0 --repeats 3
 bash scripts/fault.sh
+bash scripts/spark.sh /project/src/learning_curve.py
 ```
-This only stops the project's `datanode3`, captures reports before/during/after, waits for dead-node detection, measures the HDFS read and compares SHA-256 hashes. Restarts the node using a shell trap if interrupted normally. Check `artifacts/fault.json` and the fsck reports; verify that all nodes returned and replication recovered. HDFS reads should continue with surviving replicas; replication 3 cannot be restored while only two nodes are available. This does not establish NameNode high availability or physical host failure tolerance. Run only after ingestion; do not run concurrently with benchmark unless explicitly designing a separate experiment.
 
-## Dashboard
+Run sequentially, not concurrently. Check three live DataNodes and two NodeManagers before ingestion. Learning-curve output refuses to overwrite an existing CSV; use `--out /project/artifacts/learning_curve_new.csv` for a repeat. Other experiments may overwrite their outputs; preserve earlier results first. Dockerfile includes ML dependencies; on existing containers created before the dependency fix, install NumPy, Pandas, SciPy and PyArrow as specified in Dockerfile or recreate using the updated image. Do not rebuild a working cluster merely to view results.
+
+### Dashboard
+
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
-streamlit run dashboard.py
+python -m pip install -r requirements.txt
+python -m streamlit run dashboard.py
 ```
-Open the localhost URL printed by Streamlit. Missing results are explicitly indicated; no fabricated data is embedded.
 
-## Stop
-`docker compose down` stops services and retains HDFS volumes. `docker compose down -v` deletes all project HDFS data; only use for an intentional reset. No authentication is configured: this cluster is for an isolated local lab only.
+Open http://localhost:8501. If results were shared separately, copy the reviewed CSV/JSON files into `artifacts/`; no cluster is needed to browse historical results. HDFS console: http://localhost:9870; YARN: http://localhost:8088; Spark UI during jobs: http://localhost:4040.
 
-## Verification status
-Local parser unit tests, Python syntax, shell syntax, YAML and XML syntax were checked. Docker, Hadoop and PySpark were not installed in the authoring environment, so image builds, distributed jobs, dataset downloads and model metrics have not been verified here. Run the above stages on the target host and keep logs/results before claiming completion.
+## Methodology
+
+Regex parsing extracts header fields; normalization masks block IDs, IPs and standalone numbers. Events are grouped by referenced block, sorted by timestamp and event text to break same-second ties. Event unigrams and adjacent transition bigrams are hashed to 4,096 features. Labels join by block ID. A deterministic hash split gives approximately 60/20/20: 345,192 training, 115,068 validation and 114,801 test blocks. Class weights are derived from training only. Model and threshold selection use validation F1 (PR-AUC as model tie-break); the held-out set evaluates only the selected model and severity-rule baseline. Candidate configurations are fixed: logistic regression (30 iterations, regParam 0.01), decision tree (depth 6), random forest (20 trees, depth 6). Threshold grid 0.05–0.95. BGL alert tags are not HDFS anomaly labels. Benchmark aggregates identical severity/component keys, not full feature engineering.
+
+## Repository layout
+
+- `infra/`, `compose.yaml`, `Dockerfile`: cluster configuration
+- `scripts/`: cluster, ingestion, benchmarking and fault experiment commands
+- `src/`: Java MapReduce, Spark aggregation, ML and learning curves
+- `dashboard.py`: six historical analytics views
+- `tests/`: parser checks
+- `data/`, `artifacts/`: generated locally, ignored by Git
+
+## Limitations
+
+Block split is not chronological and does not ensure independent incidents across subsets; scores are historical, not proof of prospective failure prediction. Regex templates can retain path-specific identifiers and hashing can collide. Same-second event order is approximate. Weighted classifier scores are not calibrated probabilities. PR-AUC uses approximate Spark evaluation; binary baseline has limited ranking resolution. Models have limited hyperparameter search. Benchmark results reflect one host, workload and configuration, not universal superiority. Node outage tests container-level storage availability, not physical disk or NameNode failure; computational performance during outage was not measured. Dashboard is not live telemetry. The revised image has not been rebuilt from scratch after the dependency fix.
+
+## Data sources
+
+[Loghub](https://github.com/logpai/loghub) · [Dataset archive](https://zenodo.org/records/8196385). Cite J. Zhu et al., *Loghub: A Large Collection of System Log Datasets for AI-driven Log Analytics*, ISSRE 2023, and dataset-specific sources. Raw logs are not redistributed here.
+
+## Shutdown
+
+`docker compose down` removes containers but retains named HDFS volumes. **Never use `docker compose down -v` unless intentionally deleting stored datasets and models.** Local lab only; authentication is not configured.
